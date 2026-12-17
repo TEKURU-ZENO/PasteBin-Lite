@@ -4,6 +4,8 @@ A tiny Pastebin: create a text paste, get a shareable link, and view it — with
 
 Built with **Next.js (App Router)** and **Upstash Redis**, deployable on **Vercel**.
 
+The UI is themed as **"Ephemera"** — a vanishing note. It leans into the fact that a paste disappears: a warm archival palette (ink / vellum / brass), a Fraunces + Hanken Grotesk type pairing via `next/font`, a live character counter, TTL and view-count presets, copy-to-clipboard, and a human-readable countdown ("1 read left", "last read", "vanished") on the view page. It is responsive, keyboard-accessible, and respects `prefers-reduced-motion`.
+
 ## Run locally
 
 ```bash
@@ -26,6 +28,8 @@ node scripts/smoke.mjs https://your-app.vercel.app
 
 (The TTL checks need the server running with `TEST_MODE=1`.)
 
+The suite ([`scripts/smoke.mjs`](scripts/smoke.mjs)) covers the full lifecycle: create/read round-trips, TTL and view-limit expiry (using the `x-test-now-ms` clock), the invalid-input matrix (missing/empty/non-string content, negative/decimal/string `ttl_seconds` and `max_views`, unknown extra properties, malformed JSON), oversized body → `413`, missing paste → `404`, a 20-way concurrent read that returns exactly the view limit with no negative counts, and a check that the security headers are present.
+
 ## API
 
 | Method | Path              | Description                                                             |
@@ -35,7 +39,9 @@ node scripts/smoke.mjs https://your-app.vercel.app
 | GET    | `/api/pastes/:id` | Consume one view; 200 `{ content, remaining_views, expires_at }` or 404 `{ error }`. |
 | GET    | `/p/:id`          | HTML view of the paste (also consumes a view). 404 page if unavailable. |
 
-Validation: `content` must be a non-empty string (after trimming). `ttl_seconds` and `max_views`, if present, must be integers ≥ 1. Invalid bodies and malformed JSON return `4xx` with a JSON error.
+Validation: `content` must be a non-empty string (after trimming), up to 400,000 characters. `ttl_seconds` and `max_views`, if present, must be integers ≥ 1. The body schema is `.strict()`, so unknown properties are rejected. Invalid bodies and malformed JSON return `4xx` with a JSON error.
+
+Error responses: a request body larger than 512 KB is rejected with `413` before parsing; if Redis is unreachable while creating or reading a paste, the API returns a JSON `503 { error: "storage_unavailable" }` rather than an unhandled 500.
 
 ## Persistence layer
 
@@ -58,6 +64,8 @@ Each paste is one Redis hash under `paste:<id>`:
 
 - **Atomic consume script.** A single Lua script checks existence, expiry, and the view limit, then decrements the count — all in one atomic Redis operation. The check and the decrement cannot interleave, so concurrent fetches can never drive `remaining_views` below 0, and a paste is never served past its limit. This is what makes the concurrency test and the "no negative views" test pass together. See [`lib/consume.ts`](lib/consume.ts).
 
+- **Atomic create.** Creation writes the paste hash and sets its cleanup `EXPIRE` in a single Redis `MULTI` transaction, so a paste is never left half-written (stored without its expiry) if an invocation dies between the two commands. See [`app/api/pastes/route.ts`](app/api/pastes/route.ts).
+
 - **Logical expiry vs. Redis cleanup TTL.** Availability is decided by comparing the stored `expires_at` with a logical "now", not by Redis key expiration. A real Redis `EXPIRE` of `ttl + 1 day` is set purely for eventual cleanup. Keeping expiry logical means a test clock (`x-test-now-ms`) can fast-forward past a TTL even though the key still physically exists.
 
 - **HTML views count as views.** Visiting `/p/:id` runs the same consume script as the API, so a paste is never shown past its limits. Consequently, share links use plain `<a>` tags rather than Next's `<Link>`, because `<Link>` prefetching would silently consume views.
@@ -69,6 +77,8 @@ Each paste is one Redis hash under `paste:<id>`:
 - **XSS-safe rendering.** The paste page renders content inside `<pre>{content}</pre>`. React escapes it and there is no `dangerouslySetInnerHTML`, so script content in a paste is inert.
 
 - **All API responses are JSON.** A catch-all `app/api/[...slug]/route.ts` returns a JSON 404 for any unknown `/api/*` path, so the API never falls back to Next's HTML error page.
+
+- **Security headers.** [`next.config.mjs`](next.config.mjs) sends a Content-Security-Policy plus `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `X-Frame-Options: DENY`, and `X-DNS-Prefetch-Control: off` on every response. The CSP only relaxes `script-src` with `'unsafe-eval'` in development; production stays tight and still renders `next/font` and hydrates without violations.
 
 ## Test mode
 

@@ -1,13 +1,21 @@
 export default function NotFound() {
   return (
-    <main>
-      <h1>Paste unavailable or expired</h1>
-      <p className="sub">
-        This paste does not exist, has expired, or has reached its view limit.
-      </p>
-      <p className="meta">
-        <a href="/">Create a new paste</a>
-      </p>
+    <main className="page">
+      <a href="/" className="mark">
+        <b>Ephemera</b>
+        <span>a vanishing pastebin</span>
+      </a>
+
+      <section className="vanished">
+        <h1>This note has vanished.</h1>
+        <p>
+          It never existed, its time ran out, or it reached its last read. Either way, there&rsquo;s
+          nothing left to show.
+        </p>
+        <a className="btn-primary" href="/">
+          Write a new one
+        </a>
+      </section>
     </main>
   );
 }

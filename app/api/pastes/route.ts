@@ -8,9 +8,17 @@ import { createPasteSchema } from "@/lib/validate";
 export const dynamic = "force-dynamic";
 
 const ONE_DAY_SECONDS = 86400;
+const MAX_BODY_BYTES = 512 * 1024; // 512 KB — defense-in-depth guard before parsing
 
 // POST /api/pastes — create a paste.
 export async function POST(req: Request) {
+  // Reject an obviously oversized body before reading it. The content length is
+  // also bounded in the validation schema; this is a cheap first line.
+  const declaredLength = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    return NextResponse.json({ error: "payload_too_large" }, { status: 413 });
+  }
+
   // Malformed JSON body -> 400 JSON (never an unhandled throw).
   let body: unknown;
   try {
@@ -37,18 +45,20 @@ export async function POST(req: Request) {
   const expires_at = ttl_seconds ? now + ttl_seconds * 1000 : "";
   const remaining_views = max_views ?? "";
 
-  const redis = getRedis();
-  await redis.hset(key, {
-    content,
-    created_at: now,
-    expires_at,
-    remaining_views,
-  });
-
-  // Cleanup-only Redis TTL (ttl + 1 day). Logical expiry via expires_at still
-  // governs availability, so x-test-now-ms works even past the real-time TTL.
-  if (ttl_seconds) {
-    await redis.expire(key, ttl_seconds + ONE_DAY_SECONDS);
+  try {
+    const redis = getRedis();
+    // Store the hash and its cleanup-only TTL in ONE atomic transaction, so the
+    // key can never be left without its EXPIRE by a failed second round trip.
+    // Logical expiry via expires_at still governs availability, so x-test-now-ms
+    // works even past the real-time TTL.
+    const tx = redis.multi();
+    tx.hset(key, { content, created_at: now, expires_at, remaining_views });
+    if (ttl_seconds) {
+      tx.expire(key, ttl_seconds + ONE_DAY_SECONDS);
+    }
+    await tx.exec();
+  } catch {
+    return NextResponse.json({ error: "storage_unavailable" }, { status: 503 });
   }
 
   const origin = getOrigin(req.headers);

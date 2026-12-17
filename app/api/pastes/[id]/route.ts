@@ -9,8 +9,12 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   const { id } = await ctx.params;
   const now = getNow(req.headers);
-  const result = await consumePaste(id, now);
 
+  // A storage failure is a 503 (JSON), distinct from a genuinely missing paste.
+  const result = await consumePaste(id, now).catch(() => null);
+  if (result === null) {
+    return NextResponse.json({ error: "storage_unavailable" }, { status: 503 });
+  }
   if (!result.ok) {
     return NextResponse.json({ error: "not_found" }, { status: 404 });
   }
