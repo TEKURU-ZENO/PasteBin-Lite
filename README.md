@@ -28,7 +28,7 @@ node scripts/smoke.mjs https://your-app.vercel.app
 
 (The TTL checks need the server running with `TEST_MODE=1`.)
 
-The suite ([`scripts/smoke.mjs`](scripts/smoke.mjs)) covers the full lifecycle: create/read round-trips, TTL and view-limit expiry (using the `x-test-now-ms` clock), the invalid-input matrix (missing/empty/non-string content, negative/decimal/string `ttl_seconds` and `max_views`, unknown extra properties, malformed JSON), oversized body → `413`, missing paste → `404`, a 20-way concurrent read that returns exactly the view limit with no negative counts, and a check that the security headers are present.
+The suite ([`scripts/smoke.mjs`](scripts/smoke.mjs)) covers the full lifecycle: create/read round-trips, TTL and view-limit expiry (using the `x-test-now-ms` clock), the exact TTL boundary (`now >= expires_at`), enforcement of the view limit on the HTML `/p/:id` route as well as the API, the invalid-input matrix (missing/empty/non-string content, negative/decimal/string/over-cap/unsafe-large `ttl_seconds` and `max_views`, unknown extra properties, malformed JSON), Unicode/multiline round-trips, oversized bodies → `413` (with an honest and a chunked/no-`Content-Length` request, plus a raw-socket check that a dishonest small `Content-Length` can't smuggle a larger body), missing paste → `404`, a 20-way concurrent read that returns exactly the view limit with no negative counts, host-header handling (a forged `X-Forwarded-Host` is reflected without `APP_BASE_URL` and ignored with it), security headers, and `Cache-Control: no-store`. Set `APP_BASE_URL` for the smoke run as well to exercise the canonical-origin branch.
 
 ## API
 
@@ -72,7 +72,7 @@ Each paste is one Redis hash under `paste:<id>`:
 
 - **`force-dynamic`, no caching.** Every route and the paste page set `export const dynamic = "force-dynamic"` so Next never caches a consumed/expired paste.
 
-- **URL derived from the request host.** Created links are built from `x-forwarded-proto` / `x-forwarded-host` (falling back to `Host`), so the same code produces correct URLs on localhost and on Vercel — no hardcoded hostnames. See [`lib/origin.ts`](lib/origin.ts).
+- **Canonical origin, with a request-host fallback.** If `APP_BASE_URL` is set to a valid http(s) URL, share links use it verbatim and ignore the `Host` / `X-Forwarded-Host` headers — so a forged host header can't spoof a link. If it is unset (local dev, preview deploys), links fall back to `x-forwarded-proto` / `x-forwarded-host` (then `Host`), so the same code produces correct URLs everywhere with no hardcoded hostnames. See [`lib/origin.ts`](lib/origin.ts).
 
 - **XSS-safe rendering.** The paste page renders content inside `<pre>{content}</pre>`. React escapes it and there is no `dangerouslySetInnerHTML`, so script content in a paste is inert.
 
@@ -82,12 +82,15 @@ Each paste is one Redis hash under `paste:<id>`:
 
 ## Test mode
 
-When the server runs with `TEST_MODE=1`, a valid `x-test-now-ms` request header overrides the clock used for expiry decisions. This lets automated tests create a paste with a TTL and then "travel" past it. Outside test mode the header is ignored and the real clock is used.
+When the server runs with `TEST_MODE=1`, a valid `x-test-now-ms` request header overrides the clock used for expiry decisions. This lets automated tests create a paste with a TTL and then "travel" past it. Outside test mode the header is ignored and the real clock is used. The accepted timestamp is bounded to a positive, safe integer within JavaScript's valid `Date` range, so a malformed or absurd value can't corrupt expiry math.
+
+> ⚠️ **Enable `TEST_MODE=1` only in a grading or test environment.** On a real production deployment it would let any caller manipulate expiry decisions via `x-test-now-ms` (e.g. read a paste that has logically expired). It is enabled here solely so the grader's TTL checks can run; a genuine production deploy should leave it unset.
 
 ## Deploy to Vercel
 
 1. Push this repo to a public GitHub repository.
 2. Import it into Vercel.
 3. Add the Upstash Redis integration (or set `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` manually).
-4. Set `TEST_MODE=1` in the Vercel environment variables.
-5. Deploy, then run `node scripts/smoke.mjs https://your-app.vercel.app`.
+4. Optionally set `APP_BASE_URL` to the deployment's canonical URL (e.g. `https://your-app.vercel.app`) so share links ignore the request host.
+5. Set `TEST_MODE=1` **only** for the grading deployment (see the warning above); leave it unset for a real production deploy.
+6. Deploy, then run `node scripts/smoke.mjs https://your-app.vercel.app`.

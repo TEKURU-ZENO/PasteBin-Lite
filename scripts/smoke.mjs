@@ -10,7 +10,10 @@
  * The x-test-now-ms checks require the server to run with TEST_MODE=1.
  */
 
+import net from "node:net";
+
 const BASE = (process.argv[2] || process.env.BASE_URL || "http://localhost:3000").replace(/\/$/, "");
+const BASE_URL_OBJ = new URL(BASE);
 
 let passed = 0;
 let failed = 0;
@@ -58,6 +61,54 @@ async function getPaste(id, headers = {}) {
     /* non-JSON */
   }
   return { res, json };
+}
+
+// Open a raw TCP connection and send a hand-crafted POST, so we can set a
+// deliberately dishonest Content-Length that fetch() would otherwise overwrite.
+// Resolves to the HTTP status code. http only (no TLS).
+function rawPost(pathname, extraHeaderLines, body) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(
+      { host: BASE_URL_OBJ.hostname, port: Number(BASE_URL_OBJ.port || 80) },
+      () => {
+        const head =
+          `POST ${pathname} HTTP/1.1\r\n` +
+          `Host: ${BASE_URL_OBJ.host}\r\n` +
+          extraHeaderLines.map((l) => `${l}\r\n`).join("") +
+          `Connection: close\r\n\r\n`;
+        socket.write(head);
+        socket.write(body, () => {});
+      }
+    );
+    let data = "";
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      const statusLine = data.split("\r\n", 1)[0] || "";
+      const m = statusLine.match(/HTTP\/1\.\d (\d{3})/);
+      resolve(m ? Number(m[1]) : 0);
+    };
+    socket.setTimeout(8000, () => {
+      socket.destroy();
+      if (!settled) {
+        settled = true;
+        reject(new Error("raw socket timeout"));
+      }
+    });
+    socket.on("data", (d) => {
+      data += d.toString("latin1");
+    });
+    socket.on("end", finish);
+    socket.on("close", finish);
+    socket.on("error", (e) => {
+      if (data) finish();
+      else if (!settled) {
+        settled = true;
+        reject(e);
+      }
+    });
+  });
 }
 
 async function main() {
@@ -274,6 +325,80 @@ async function main() {
       const cc = (res.headers.get("cache-control") || "").toLowerCase();
       assert("paste API sends Cache-Control: no-store", cc.includes("no-store"), `cache-control=${cc}`);
     }
+  }
+
+  // 15. exact TTL boundary: consume uses now >= expires_at, so at now === expires_at it is gone
+  {
+    const now = Date.now();
+    const { json } = await createPaste({ content: "boundary", ttl_seconds: 60 }, { "x-test-now-ms": String(now) });
+    const id = requireId("TTL boundary", json);
+    if (id) {
+      // No view limit, so these reads don't consume each other.
+      const before = await getPaste(id, { "x-test-now-ms": String(now + 59999) }); // 1 ms before expiry
+      const atExpiry = await getPaste(id, { "x-test-now-ms": String(now + 60000) }); // exactly expires_at
+      assert(
+        "TTL boundary: 200 at expires_at-1ms, 404 at expires_at (now>=expires_at)",
+        before.res.status === 200 && atExpiry.res.status === 404,
+        `before=${before.res.status}, at=${atExpiry.res.status} (needs TEST_MODE=1)`
+      );
+    }
+  }
+
+  // 16. the HTML route enforces the view limit too (regression for /p/:id consumption)
+  {
+    const content = "html-mv1-" + Date.now();
+    const { json } = await createPaste({ content, max_views: 1 });
+    const id = requireId("HTML max_views=1", json);
+    if (id) {
+      const first = await fetch(`${BASE}/p/${id}`);
+      const firstHtml = await first.text();
+      const second = await fetch(`${BASE}/p/${id}`);
+      assert(
+        "HTML /p/:id with max_views=1: 200 then 404",
+        first.status === 200 && firstHtml.includes(content) && second.status === 404,
+        `first=${first.status}, second=${second.status}`
+      );
+    }
+  }
+
+  // 17. host-header handling. With APP_BASE_URL set (matching the server), a forged
+  //     X-Forwarded-Host must be ignored; unset, the documented fallback uses it.
+  {
+    const expectedBase = process.env.APP_BASE_URL?.trim();
+    const { res, json } = await createPaste(
+      { content: "host-" + Date.now() },
+      { "x-forwarded-host": "evil.example.com", "x-forwarded-proto": "https" }
+    );
+    if (res.status === 201 && json?.url) {
+      if (expectedBase) {
+        assert("forged X-Forwarded-Host ignored (APP_BASE_URL set)", json.url.startsWith(expectedBase), `url=${json.url}`);
+      } else {
+        assert("no APP_BASE_URL: share URL reflects request host (documented fallback)", json.url.includes("evil.example.com"), `url=${json.url}`);
+      }
+    } else {
+      bad("host-header handling", `create failed status=${res.status}`);
+    }
+  }
+
+  // 18. a dishonest (too-small) Content-Length cannot smuggle a larger body (http only)
+  if (BASE_URL_OBJ.protocol === "http:") {
+    const body = Buffer.from(JSON.stringify({ content: "x".repeat(2048) }));
+    let status = 0;
+    try {
+      // Declare 5 bytes but send ~2 KB: HTTP framing stops the handler at the
+      // declared length, so the extra bytes are never parsed or stored. The
+      // server must answer 4xx and stay healthy — no crash, no 5xx.
+      status = await rawPost("/api/pastes", ["Content-Type: application/json", "Content-Length: 5"], body);
+    } catch (e) {
+      bad("misleading Content-Length handled safely", String(e));
+    }
+    if (status) {
+      assert("misleading Content-Length -> 4xx (no bypass, no 5xx)", status >= 400 && status < 500, `status=${status}`);
+      const hz = await fetch(`${BASE}/api/healthz`);
+      assert("server healthy after misleading Content-Length", hz.status === 200, `healthz=${hz.status}`);
+    }
+  } else {
+    console.log("  SKIP  misleading Content-Length (raw socket test runs over http only)");
   }
 
   console.log(`\n${passed} passed, ${failed} failed\n`);
