@@ -7,7 +7,10 @@ export function getNow(headers: { get(name: string): string | null }): number {
     const raw = headers.get("x-test-now-ms");
     if (raw !== null && raw.trim() !== "") {
       const n = Number(raw);
-      if (Number.isFinite(n)) {
+      // Accept only a sane, positive, safe-integer millisecond timestamp.
+      // Anything else (NaN, negative, Infinity, or beyond the safe range) is
+      // ignored so a malformed clock can't corrupt expiry math.
+      if (Number.isSafeInteger(n) && n > 0) {
         return n;
       }
     }

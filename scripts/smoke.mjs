@@ -173,6 +173,9 @@ async function main() {
       ["max_views decimal", { content: "x", max_views: 2.5 }],
       ['max_views "2" (string)', { content: "x", max_views: "2" }],
       ["unknown extra property", { content: "x", admin: true }],
+      ["ttl_seconds over cap", { content: "x", ttl_seconds: 40_000_000 }],
+      ["max_views over cap", { content: "x", max_views: 5_000_000 }],
+      ["ttl_seconds unsafe-large integer", { content: "x", ttl_seconds: Number.MAX_SAFE_INTEGER + 2 }],
       ["malformed JSON", "{ not json"],
     ];
     for (const [label, body] of cases) {
@@ -181,11 +184,46 @@ async function main() {
     }
   }
 
-  // 9. oversized body -> 413 (body-size guard)
+  // 8b. Unicode + multiline content survives a round-trip byte-for-byte
+  {
+    const content = "héllo 🌍 café\nsecond line\twith a tab\n日本語 — ok";
+    const { json } = await createPaste({ content });
+    const id = requireId("unicode/multiline", json);
+    if (id) {
+      const got = await getPaste(id);
+      assert("unicode + multiline round-trip exactly", got.res.status === 200 && got.json?.content === content, `status=${got.res.status}`);
+    }
+  }
+
+  // 9. oversized body -> 413 (body-size guard), with and without Content-Length
   {
     const huge = "x".repeat(600 * 1024); // 600 KB > 512 KB guard
     const { res, json } = await createPaste({ content: huge });
     assert("oversized body -> 413 JSON", res.status === 413 && json && "error" in json, `status=${res.status}`);
+  }
+  {
+    // A streamed body carries no Content-Length (chunked), so this reaches the
+    // server only through the streaming byte-counter, not the header fast-path.
+    const payload = new TextEncoder().encode(JSON.stringify({ content: "x".repeat(600 * 1024) }));
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(payload);
+        c.close();
+      },
+    });
+    let status = 0;
+    try {
+      const res = await fetch(`${BASE}/api/pastes`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: stream,
+        duplex: "half",
+      });
+      status = res.status;
+    } catch (e) {
+      bad("oversized body without Content-Length -> 413", String(e));
+    }
+    if (status) assert("oversized body without Content-Length -> 413", status === 413, `status=${status}`);
   }
 
   // 10. missing paste -> 404 JSON
@@ -224,6 +262,18 @@ async function main() {
     const nosniff = (res.headers.get("x-content-type-options") || "").toLowerCase() === "nosniff";
     const csp = (res.headers.get("content-security-policy") || "").length > 0;
     assert("security headers present (nosniff + CSP)", nosniff && csp, `nosniff=${nosniff}, csp=${csp}`);
+  }
+
+  // 14. paste responses are not cacheable (Cache-Control: no-store)
+  {
+    const { json } = await createPaste({ content: "cache-check-" + Date.now() });
+    const id = requireId("no-store header", json);
+    if (id) {
+      const res = await fetch(`${BASE}/api/pastes/${id}`);
+      await res.text();
+      const cc = (res.headers.get("cache-control") || "").toLowerCase();
+      assert("paste API sends Cache-Control: no-store", cc.includes("no-store"), `cache-control=${cc}`);
+    }
   }
 
   console.log(`\n${passed} passed, ${failed} failed\n`);

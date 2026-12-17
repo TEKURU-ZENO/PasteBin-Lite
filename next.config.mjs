@@ -24,10 +24,19 @@ const securityHeaders = [
   { key: "X-DNS-Prefetch-Control", value: "off" },
 ];
 
+// Pastes are one-time / expiring, so their responses must never be cached by a
+// browser or shared proxy. Scoped to the dynamic routes only, so Next's
+// immutable static assets (/_next/static) keep their long-lived caching.
+const noStore = [{ key: "Cache-Control", value: "no-store" }];
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders }];
+    return [
+      { source: "/:path*", headers: securityHeaders },
+      { source: "/api/:path*", headers: noStore },
+      { source: "/p/:path*", headers: noStore },
+    ];
   },
 };
 

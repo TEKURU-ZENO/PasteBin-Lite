@@ -26,7 +26,35 @@ export default async function PastePage({ params }: { params: Promise<{ id: stri
   const { id } = await params;
   const h = await headers();
   const now = getNow(h);
-  const result = await consumePaste(id, now);
+
+  // A storage failure must not crash into Next's generic error page. Render a
+  // calm, on-theme "try again" state instead; the paste itself is untouched.
+  let result;
+  try {
+    result = await consumePaste(id, now);
+  } catch {
+    return (
+      <main className="page">
+        <a href="/" className="mark">
+          <b>Ephemera</b>
+          <span>a vanishing pastebin</span>
+        </a>
+        <section className="read">
+          <div className="status">
+            <span className="spent">The archive is unreachable right now.</span>
+          </div>
+          <div className="actions">
+            <a className="btn-ghost" href={`/p/${id}`}>
+              Try again
+            </a>
+            <a className="btn-ghost" href="/">
+              Write a note
+            </a>
+          </div>
+        </section>
+      </main>
+    );
+  }
 
   if (!result.ok) {
     notFound();

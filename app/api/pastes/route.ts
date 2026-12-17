@@ -8,21 +8,61 @@ import { createPasteSchema } from "@/lib/validate";
 export const dynamic = "force-dynamic";
 
 const ONE_DAY_SECONDS = 86400;
-const MAX_BODY_BYTES = 512 * 1024; // 512 KB — defense-in-depth guard before parsing
+const MAX_BODY_BYTES = 512 * 1024; // 512 KB
+
+// Read the request body while enforcing a hard byte cap. Counting bytes as we
+// stream means a missing or dishonest Content-Length cannot smuggle an
+// oversized payload past the guard: we stop reading (and cancel the stream) the
+// moment the limit is crossed, so we never buffer the whole blob in memory.
+async function readLimitedBody(
+  req: Request,
+  limit: number
+): Promise<{ tooLarge: boolean; text: string }> {
+  if (!req.body) {
+    const text = await req.text();
+    return { tooLarge: Buffer.byteLength(text) > limit, text };
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      return { tooLarge: true, text: "" };
+    }
+    chunks.push(value);
+  }
+  return { tooLarge: false, text: Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8") };
+}
 
 // POST /api/pastes — create a paste.
 export async function POST(req: Request) {
-  // Reject an obviously oversized body before reading it. The content length is
-  // also bounded in the validation schema; this is a cheap first line.
+  // Fast-reject honest clients that declare an oversized length, then enforce
+  // the real cap while streaming (the declared length is not trusted).
   const declaredLength = Number(req.headers.get("content-length") ?? "0");
   if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
     return NextResponse.json({ error: "payload_too_large" }, { status: 413 });
   }
 
-  // Malformed JSON body -> 400 JSON (never an unhandled throw).
+  let raw: string;
+  try {
+    const read = await readLimitedBody(req, MAX_BODY_BYTES);
+    if (read.tooLarge) {
+      return NextResponse.json({ error: "payload_too_large" }, { status: 413 });
+    }
+    raw = read.text;
+  } catch {
+    return NextResponse.json({ error: "invalid_body" }, { status: 400 });
+  }
+
+  // Malformed (or empty) JSON body -> 400 JSON (never an unhandled throw).
   let body: unknown;
   try {
-    body = await req.json();
+    body = JSON.parse(raw);
   } catch {
     return NextResponse.json({ error: "invalid_json" }, { status: 400 });
   }
